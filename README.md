@@ -15,6 +15,10 @@ $ composer require dtyq/sdk-base -vvv
 
 `LoggerProxy` 默认会过滤所有结构化日志中的常见敏感 Header、查询参数和 JSON 字段，包括 `Authorization`、`Cookie`、`password`、`token`、`ak`、`sk` 等，因此请求和响应日志都会被统一处理。
 
+默认规则还覆盖对象存储临时凭证（`AccessKeyId`、`SecretAccessKey`、`SessionToken`、`sts_token` 等）和表单直传、预签名 URL 的签名参数。字段名不区分大小写，并忽略下划线和短横线，`AccessKeyId`、`access_key_id`、`access-key-id` 视为同一个字段；以 `token`、`secret`、`password`、`signature` 结尾的字段和 Header 同样会被过滤，例如 `x-acs-dingtalk-access-token`。
+
+日志消息文本不会被过滤，敏感数据要放进结构化上下文。
+
 可以通过配置追加敏感字段、修改脱敏占位符，并传入自定义过滤回调：
 
 ```php

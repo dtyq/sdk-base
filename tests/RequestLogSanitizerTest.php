@@ -167,6 +167,143 @@ class RequestLogSanitizerTest extends TestCase
     }
 
     /**
+     * 验证文件服务返回的对象存储临时凭证在响应日志中打码，过期时间、目录等排查字段保留。
+     */
+    public function testTemporaryCredentialFieldsAreMaskedInResponseContent(): void
+    {
+        $sanitizer = new LogSanitizer(new LogSanitizerConfig());
+
+        $context = $sanitizer->sanitize('info', 'client_request', [
+            'uri' => 'https://file-service.example/api/temporary-credential',
+            'elapsed_time' => 12.5,
+            'options' => [
+                'headers' => ['request-id' => 'cloudfile_abc123', 'token' => 'file-service-token'],
+                'json' => ['platform' => 'tos', 'key' => 'app-key', 'policy' => ['dir' => 'org/app/']],
+            ],
+            'content' => json_encode([
+                'code' => 1000,
+                'data' => [
+                    'platform' => 'tos',
+                    'temporary_credential' => [
+                        'host' => 'https://bucket.example',
+                        'dir' => 'org/app/',
+                        'expires' => 3600,
+                        'credentials' => [
+                            'AccessKeyId' => 'AKLTsyntheticAccessKeyId',
+                            'SecretAccessKey' => 'syntheticSecretAccessKeyValue',
+                            'SessionToken' => 'syntheticSessionTokenValue',
+                            'ExpiredTime' => '2026-12-15T12:00:00Z',
+                        ],
+                    ],
+                ],
+            ], JSON_THROW_ON_ERROR),
+        ]);
+
+        $this->assertSame('cloudfile_abc123', $context['options']['headers']['request-id']);
+        $this->assertSame('fil***ken', $context['options']['headers']['token']);
+        $this->assertSame('app-key', $context['options']['json']['key']);
+        $this->assertSame(12.5, $context['elapsed_time']);
+        $content = json_decode($context['content'], true, 512, JSON_THROW_ON_ERROR);
+        $credential = $content['data']['temporary_credential'];
+        $this->assertSame([
+            'AccessKeyId' => 'AKL***yId',
+            'SecretAccessKey' => 'syn***lue',
+            'SessionToken' => 'syn***lue',
+            'ExpiredTime' => '2026-12-15T12:00:00Z',
+        ], $credential['credentials']);
+        $this->assertSame('https://bucket.example', $credential['host']);
+        $this->assertSame('org/app/', $credential['dir']);
+        $this->assertSame(3600, $credential['expires']);
+    }
+
+    /**
+     * 验证各家对象存储凭证的驼峰、下划线、短横线写法都会打码，对象路径和策略不受影响。
+     */
+    public function testCredentialFieldNamesMatchAcrossNamingStyles(): void
+    {
+        $sanitizer = new LogSanitizer(new LogSanitizerConfig());
+
+        $context = $sanitizer->sanitize('info', 'test', [
+            'credential' => [
+                'access_key_id' => 'synthetic-access-key-id',
+                'access_key_secret' => 'synthetic-access-key-secret',
+                'sts_token' => 'synthetic-sts-token',
+                'accessKey' => 'synthetic-access-key',
+                'secretKey' => 'synthetic-secret-key',
+                'securityToken' => 'synthetic-security-token',
+                'accessid' => 'synthetic-access-id',
+                'signature' => 'synthetic-signature',
+                'x-tos-signature' => 'synthetic-tos-signature',
+                'x-tos-credential' => 'synthetic-tos-credential',
+                'policy' => 'eyJleHBpcmF0aW9uIjoiMjAyNiJ9',
+                'key' => 'org/app/file.txt',
+                'max_tokens' => 1024,
+            ],
+        ]);
+
+        $this->assertSame([
+            'access_key_id' => 'syn***-id',
+            'access_key_secret' => 'syn***ret',
+            'sts_token' => 'syn***ken',
+            'accessKey' => 'syn***key',
+            'secretKey' => 'syn***key',
+            'securityToken' => 'syn***ken',
+            'accessid' => 'syn***-id',
+            'signature' => 'syn***ure',
+            'x-tos-signature' => 'syn***ure',
+            'x-tos-credential' => 'syn***ial',
+            'policy' => 'eyJleHBpcmF0aW9uIjoiMjAyNiJ9',
+            'key' => 'org/app/file.txt',
+            'max_tokens' => 1024,
+        ], $context['credential']);
+    }
+
+    /**
+     * 验证以 token、secret 结尾的 Header 和预签名 URL 的签名参数会打码。
+     */
+    public function testTokenHeadersAndPresignedUrlSignaturesAreMasked(): void
+    {
+        $sanitizer = new LogSanitizer(new LogSanitizerConfig());
+
+        $context = $sanitizer->sanitize('info', 'client_request', [
+            'uri' => 'https://bucket.example/a.txt?X-Amz-Expires=3600&X-Amz-Credential=AKIDsynthetic%2F20261215&X-Amz-Security-Token=synthetic-session&X-Amz-Signature=synthetic-signature',
+            'options' => [
+                'headers' => [
+                    'x-acs-dingtalk-access-token' => 'synthetic-dingtalk-token',
+                    'X-App-Secret' => 'synthetic-app-secret',
+                    'Content-Type' => 'application/json',
+                ],
+            ],
+        ]);
+
+        $this->assertSame('syn***ken', $context['options']['headers']['x-acs-dingtalk-access-token']);
+        $this->assertSame('syn***ret', $context['options']['headers']['X-App-Secret']);
+        $this->assertSame('application/json', $context['options']['headers']['Content-Type']);
+        $this->assertStringContainsString('X-Amz-Expires=3600', $context['uri']);
+        $this->assertStringNotContainsString('synthetic-session', $context['uri']);
+        $this->assertStringNotContainsString('synthetic-signature', $context['uri']);
+        $this->assertStringNotContainsString('AKIDsynthetic%2F20261215', $context['uri']);
+    }
+
+    /**
+     * 验证调用方追加的字段名同样按归一化规则匹配。
+     */
+    public function testCustomSensitiveFieldsMatchAcrossNamingStyles(): void
+    {
+        $sanitizer = new LogSanitizer(new LogSanitizerConfig([
+            'mask_mode' => 'full',
+            'sensitive_fields' => ['contact_phone'],
+        ]));
+
+        $context = $sanitizer->sanitize('info', 'test', [
+            'contactPhone' => '13800000000',
+            'name' => 'test',
+        ]);
+
+        $this->assertSame(['contactPhone' => '***', 'name' => 'test'], $context);
+    }
+
+    /**
      * 验证配置回调能够分别处理请求和响应日志。
      */
     public function testClientRequestUsesDefaultAndCustomSanitizers(): void
